@@ -1,10 +1,10 @@
 // ==UserScript==
-// @name         四川干部网络学院 · 青川专题班学习助手
-// @namespace    scgb.qingchuan.local
-// @version      1.0.0
-// @description  前台辅助选课、续播、核对学时，遇到人工确认暂停
+// @name         四川干部网络学院 · 通用学习助手
+// @namespace    scgb.study.local
+// @version      2.0.0
+// @description  自动静音、课程与章节核查、有限恢复、跨标签任务协调
 // @match        https://web.scgb.gov.cn/*
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        none
 // @noframes
 // ==/UserScript==
@@ -12,125 +12,69 @@
 (() => {
   'use strict';
 
-  // ==================== 一、集中配置 ====================
+  // ============================================================
+  // 一、统一配置
+  // ============================================================
 
   const C = {
-    id: '01a25996-d94b-7b33-a7aa-c729111d575c',
-    name: '青川县2026年全县乡科级党政领导干部、一级主任科员及相当层次职级以下公务员网络专题培训班',
-
-    load: 90000,       // 页面加载超时，毫秒
-    open: 100000,      // 等待课程标签页接手
-    sync: 45000,       // 等待平台进度同步
-    stall: 50000,      // 视频播放停滞超时
-    settle: 700,       // DOM 稳定观察时间
-    retry: 2,          // 同一阶段最大重试次数
-    maxPages: 60,      // 分页安全上限
-    auditMin: 60,      // 随机只读检查最小间隔，秒
-    auditMax: 240      // 随机只读检查最大间隔，秒
+    load: 90000,          // 页面加载超时，毫秒
+    open: 100000,         // 等待新课程标签页接手
+    sync: 60000,          // 等待平台学时同步
+    stall: 50000,         // 播放停滞超时
+    settle: 850,          // DOM 稳定观察时间
+    switchWait: 30000,    // 章节切换超时
+    resumeWait: 2600,     // 暂停后的观察时间
+    retry: 2,             // 最大异常重试次数
+    pages: 100,           // 最大扫描页数
+    auditMin: 60,         // 随机只读检查最小间隔，秒
+    auditMax: 240         // 随机只读检查最大间隔，秒
   };
 
-  const K = 'qc.study.v1.' + C.id;
-  const HOME = '/#/myClass?id=' + C.id + '&collected=0';
+  const K = 'scgb.assist.v2';
+  const M = K + '.mute';
 
-  // ==================== 二、通用工具 ====================
+  // ============================================================
+  // 二、公共工具
+  // ============================================================
 
-  const $ = (q, r = document) => r.querySelector(q);
-  const $$ = (q, r = document) => Array.from(r.querySelectorAll(q));
+  const $ = (q, r = document) =>
+    r?.querySelector(q);
 
-  const txt = e => (e?.textContent || '').replace(/\s+/g, '');
+  const all = (q, r = document) =>
+    Array.from(r?.querySelectorAll(q) || []);
 
-  const visible = e =>
-    !!e &&
-    e.getClientRects().length > 0 &&
+  const clean = s =>
+    (s || '').replace(/\s+/g, '').trim();
+
+  const text = e =>
+    clean(e?.textContent);
+
+  const shown = e =>
+    !!e?.getClientRects().length &&
     getComputedStyle(e).visibility !== 'hidden';
 
-  const now = () => Date.now();
+  const tidy = v =>
+    /^[\w.-]{1,100}$/.test(v || '') ? v : '';
 
-  const fmt = t => Number.isFinite(t) && t >= 0
-    ? [
-        Math.floor(t / 3600),
-        Math.floor(t / 60) % 60,
-        Math.floor(t) % 60
-      ].map(x => String(x).padStart(2, '0')).join(':')
-    : '--';
+  const now = () => performance.now();
 
-  // 只允许目标培训班及其课程详情页运行。
-  function route() {
-    const [path, qs] = location.hash.split('?');
-    const p = new URLSearchParams(qs);
-
-    if (location.pathname !== '/') return '';
-
-    if (path === '#/myClass' && p.get('id') === C.id) {
-      return 'list';
-    }
-
-    if (
-      path === '#/course' &&
-      p.get('classId') === C.id &&
-      /^[a-f0-9-]{36}$/i.test(p.get('id') || '')
-    ) {
-      return p.get('id');
-    }
-
-    return '';
-  }
-
-  // ==================== 三、课程名称与学时解析 ====================
-
-  /*
-   * 实际网站的课程名称印在封面图片中。
-   * 以下名称依据本培训班的24张课程封面逐一整理。
-   * 前8位仅用于显示名称，匹配详情页时使用完整图片文件名。
-   */
-
-  const names = {
-    af5db3e8: '落实全面从严治党责任',
-    '4d6cf261': '认真学习习近平总书记关于树立和践行正确政绩观的重要论述',
-    e545a5ef: '树立和践行正确政绩观起决定性作用的是党性',
-    f3552204: '密切党群关系始终是中国共产党立于不败之地的根基',
-    '36dc9a85': '习近平新时代中国特色社会主义思想和《习近平谈治国理政》第五卷讲解',
-    baa44f32: '四川建设经济大省和国家战略大后方研究（总论）',
-    '17143576': '在推进乡村振兴上全面发力研究',
-    e06b4005: '坚持党的领导是中国特色社会主义最本质的特征',
-    ed800cc1: '坚持锤炼坚强党性',
-    '86a27cd8': '坚持用党的创新理论凝心铸魂',
-    '83f0423c': '坚持用严明的纪律管全党治全党',
-    c02462e3: '坚持制度治党、依规治党',
-    '37c73099': '深入学习贯彻习近平党建思想',
-    '42d28116': '跟习近平总书记学调查研究',
-    '6ec8d902': '持续落实中央八项规定精神，更好发挥政治引领和政治保障作用',
-    '093e6eb2': '坚持全面从严治党',
-    dc42c816: '坚持一体推进不敢腐不能腐不想腐',
-    dd79d971: '提高应急处突能力',
-    '8dbef2fe': '增强防范化解风险本领',
-    '99144b3e': '推动人工智能开源社区建设，促进开源生态繁荣',
-    '73b9ffcd': '坚持党建引领，提升基层治理效能',
-    '4c9adafb': '政府执政与改革创新本领',
-    '49c5ca35': '提高舆论引导能力',
-    '0f0a436d': 'AI时代的领导力变革'
+  const fail = (msg, retry = false) => {
+    throw { msg, retry };
   };
 
-  // 只提取封面文件名，忽略查询参数。
-  function cover(img) {
-    const file = (img?.getAttribute('src') || '')
-      .split(/[?#]/)[0]
-      .split('/')
-      .pop();
+  const time = n => !Number.isFinite(n)
+    ? '--'
+    : [
+        Math.floor(n / 3600),
+        Math.floor(n / 60) % 60,
+        Math.floor(n) % 60
+      ].map(x => String(x).padStart(2, '0')).join(':');
 
-    return /^[a-f0-9-]{32,36}\.(png|jpe?g|webp)$/i.test(file)
-      ? file
-      : '';
-  }
-
-  /*
-   * 使用百分之一学时作为整数单位，避免浮点误差。
-   * 空值、0/0、错误格式均不得认定为完成。
-   * 班级总指标允许实际学时超过要求学时。
-   */
-  function hours(str, goal = false) {
-    const m = str.match(
-      /^(\d+(?:\.\d{1,2})?)学时\/(\d+(?:\.\d{1,2})?)学时$/
+  // 使用百分之一学时作为整数计算单位。
+  // 班级总学时可以超过指标，单门课程异常超额则停止识别。
+  function hours(s, goal = false) {
+    const m = clean(s).match(
+      /^(?:学习进度[：:]?)?(\d+(?:\.\d{1,2})?)学时[\/／](\d+(?:\.\d{1,2})?)学时$/
     );
 
     if (!m) return null;
@@ -143,370 +87,937 @@
       : null;
   }
 
-  // 根据网站实际显示的章节状态分类。
-  function chapter(str) {
-    if (/^已完成[（(]\d+(?:\.\d+)?[）)]学时$/.test(str)) {
+  // 章节状态分类。
+  // 100%仍需等待平台正式显示已完成。
+  function mark(s) {
+    if (/^已完成(?:[（(]\d+(?:\.\d+)?[）)]学时)?$/.test(s)) {
       return 'done';
     }
 
-    const m = str.match(/^已学习[：:](\d+(?:\.\d+)?)%$/);
+    if (/^(未学习|未开始)$/.test(s)) {
+      return 'todo';
+    }
 
-    if (!m || +m[1] > 100) return '';
+    const m = s.match(/^已学习[：:]?(\d+(?:\.\d+)?)%$/);
 
-    // 即使显示100%，也继续等待平台的正式完成标记。
-    return +m[1] === 100 ? 'sync' : 'todo';
+    return !m || +m[1] > 100
+      ? ''
+      : +m[1] === 100
+        ? 'sync'
+        : 'todo';
   }
 
-  // ==================== 四、课程列表读取 ====================
+  // 动态提取课程封面标识，不保存查询参数。
+  function imageKey(img) {
+    const src = img?.getAttribute('src') || '';
 
-  function pageData() {
-    const box = $('.class-box');
-
-    if (
-      !box ||
-      txt($('.class-info .title-box .fw_bold', box)) !== C.name ||
-      txt($('.ivu-tabs-tab-active', box)) !== '课程表' ||
-      txt($('.tab .item.active', box)) !== '全部'
-    ) {
-      return null;
+    if (!src || /^(data|blob):/i.test(src)) {
+      return '';
     }
 
-    const goal = hours(
-      txt($('.class-info .c_red', box)?.parentElement),
-      true
+    const file = src.split(/[?#]/)[0].split('/').pop();
+
+    return /^[\w.-]{4,150}\.(png|jpe?g|webp|avif)$/i.test(file)
+      ? file
+      : '';
+  }
+
+  // 从章节目录推导课程名称。
+  // 多章节只有在去除分节后缀后名称一致时才采用。
+  function titleOf(items) {
+    const names = items.map(x => x.name);
+
+    if (names.length === 1) return names[0];
+
+    const base = names.map(n =>
+      n.replace(
+        /[（(](?:上|中|下|[一二三四五六七八九十\d]+)(?:集|篇|讲)?[）)]$/,
+        ''
+      )
     );
 
-    const pg = $('.pages .ivu-page', box);
+    return base[0] && base.every(x => x === base[0])
+      ? base[0]
+      : '';
+  }
 
-    if (!pg || !goal) return null;
+  // ============================================================
+  // 三、四川干部网络学院页面适配层
+  // 网站改版后优先维护本模块。
+  // ============================================================
 
-    const n = +txt($('.ivu-page-item-active', pg));
+  const Site = {
 
-    const size = parseInt(
-      txt($('.ivu-select-selected-value', pg)),
-      10
-    );
+    // 动态识别班级、课程及当前路由。
+    route() {
+      const [path, query] = location.hash.slice(1).split('?');
 
-    const next = $('.ivu-page-next', pg);
+      const p = new URLSearchParams(query || location.search);
 
-    const more = next &&
-      !next.classList.contains('ivu-page-disabled');
+      const id = tidy(p.get('id'));
+      const cls = tidy(p.get('classId'));
 
-    const cards = $$('.course-list > .item', box);
+      const name = text(
+        $('.class-box .class-info .title-box .fw_bold')
+      );
 
-    if (
-      !n ||
-      !size ||
-      !next ||
-      !cards.length ||
-      cards.length > size ||
-      (more && cards.length !== size)
-    ) {
-      return null;
-    }
+      const other = ![
+        '/index',
+        '/login',
+        '/course',
+        '/myClass',
+        '/personal'
+      ].includes(path);
 
-    const rows = [];
-
-    for (const e of cards) {
-      const img = $('.cover img', e);
-      const key = cover(img);
-
-      const h = hours(txt($('.info-box .progress', e)));
-
-      const label = txt($('.cover-box span', e))
-        .match(/^学时数[：:](\d+(?:\.\d+)?)$/);
-
-      // 同时校验封面学时数及右下角总学时。
       if (
-        !key ||
-        !h ||
-        !label ||
-        Math.round(+label[1] * 100) !== h.b
+        path === '/myClass' ||
+        (other && name && $('.class-box .course-list'))
+      ) {
+        const c = id || cls;
+
+        const home = c && path === '/myClass'
+          ? '/#/myClass?' +
+            (id ? 'id' : 'classId') +
+            '=' +
+            encodeURIComponent(c) +
+            (
+              /^[01]$/.test(p.get('collected') || '')
+                ? '&collected=' + p.get('collected')
+                : ''
+            )
+          : '';
+
+        return {
+          kind: 'list',
+          cls: c,
+          name,
+          home,
+          key: c
+            ? 'class:' + c
+            : name
+              ? 'name:' + name
+              : ''
+        };
+      }
+
+      if (
+        path === '/course' ||
+        (other && $('.list-box .catalog') && this.player())
+      ) {
+        const cid =
+          id ||
+          tidy(p.get('courseId')) ||
+          imageKey($('.list-box .r-box img.cover'));
+
+        return {
+          kind: 'course',
+          cls,
+          cid,
+          key: !cid
+            ? ''
+            : cls
+              ? 'class:' + cls
+              : 'course:' + cid
+        };
+      }
+
+      return {
+        kind: '',
+        key: ''
+      };
+    },
+
+    // 检查真实的页面加载遮罩。
+    busy() {
+      return all('.el-loading-mask,.ivu-spin-fix').some(shown);
+    },
+
+    /*
+     * 识别平台弹窗。
+     * 普通断点续播倒计时由网站自行处理。
+     * 无法确认性质的弹窗交给本人处理。
+     */
+    dialog(root = document) {
+      const msg = all(
+        '.ivu-message-notice,.el-message,' +
+        '.ivu-notice-notice,[role="alert"]',
+        root
+      ).filter(shown).map(text).join('');
+
+      if (
+        /登录|认证|验证|签到|人脸|答题|访问限制|多端|重复播放|禁止|本人确认/
+          .test(msg)
+      ) {
+        return '平台要求处理登录、验证或学习提示';
+      }
+
+      const ask = all(
+        '.play-box button,' +
+        '.play-box [role="button"],' +
+        '.play-box .confirm-btn',
+        root
+      ).some(e =>
+        shown(e) &&
+        /^(继续|继续学习|确认学习|我在学习|点击验证|签到|继续观看)$/
+          .test(text(e))
+      );
+
+      if (ask) {
+        return '播放器要求确认，请本人操作';
+      }
+
+      const boxes = all(
+        '.ivu-modal-wrap,' +
+        '.el-dialog__wrapper,' +
+        '.el-message-box__wrapper,' +
+        'dialog[open],' +
+        '.ivu-drawer-wrap,' +
+        '[aria-modal="true"],' +
+        '[role="alertdialog"],' +
+        '[role="dialog"]',
+        root
+      ).filter(shown);
+
+      const outer = boxes.filter(e =>
+        !boxes.some(o => o !== e && o.contains(e))
+      );
+
+      if (!outer.length) {
+        return all(
+          '.ivu-modal-mask,.v-modal,.el-overlay',
+          root
+        ).some(shown)
+          ? 'wait'
+          : '';
+      }
+
+      const first = outer[0];
+
+      const s = clean(first.innerText)
+        .replace(/[\uE000-\uF8FF]/g, '');
+
+      if (
+        outer.length === 1 &&
+        first.matches('.ivu-modal-wrap.error-modal') &&
+        /^系统提示是否从(?:\d+小时)?\d+分\d+秒继续播放[?？]取消确定[（(]\d+[）)]$/
+          .test(s)
+      ) {
+        return 'resume';
+      }
+
+      return '发现弹窗，请本人处理后再继续';
+    },
+
+    // 读取课程表当前页。
+    page() {
+      const box = $('.class-box');
+
+      if (!box) return null;
+
+      const title = text(
+        $('.class-info .title-box .fw_bold', box)
+      );
+
+      const status = text(
+        $('.class-detail-box .status', box)
+      );
+
+      const tab = text(
+        $('.ivu-tabs-tab-active', box)
+      );
+
+      const filter = text(
+        $('.tab .item.active', box)
+      );
+
+      if (!title) return null;
+
+      if (status && status !== '进行中') {
+        fail('班级状态为“' + status + '”，请核实');
+      }
+
+      if (
+        (tab && tab !== '课程表') ||
+        (filter && filter !== '全部')
+      ) {
+        fail('请选中“课程表”和“全部”后继续');
+      }
+
+      const goal = hours(
+        text($('.class-info .c_red', box)?.parentElement),
+        true
+      );
+
+      const pg = $(
+        '.pages .ivu-page,.el-pagination',
+        box
+      );
+
+      const n = pg
+        ? +text(
+            $(
+              '.ivu-page-item-active,' +
+              '.el-pager .active,' +
+              '.el-pager .is-active',
+              pg
+            )
+          )
+        : 1;
+
+      const size = parseInt(
+        text($('.ivu-select-selected-value', pg)),
+        10
+      ) || 0;
+
+      const next = $('.ivu-page-next,.btn-next', pg);
+
+      const more = !!next && !this.disabled(next);
+
+      const cards = all('.course-list > .item', box);
+
+      if (
+        !cards.length ||
+        !n ||
+        (pg && !next) ||
+        (
+          size &&
+          (
+            cards.length > size ||
+            (more && cards.length !== size)
+          )
+        )
       ) {
         return null;
       }
 
-      const name =
-        names[key.slice(0, 8)] ||
-        img.title ||
-        img.alt ||
-        txt($('.speaker', e));
+      if (!pg && !goal) return null;
 
-      rows.push({
-        key,
-        name,
-        img,
-        ...h
-      });
-    }
+      const rows = [];
 
-    // 用完整卡片内容识别翻页是否真正完成。
-    return {
-      n,
-      size,
-      more,
-      next,
-      pg,
-      rows,
-      goal,
-      sig: rows
-        .map(r => r.key + '@' + r.a + '/' + r.b)
-        .join('|')
-    };
-  }
+      for (const e of cards) {
+        const img = $('.cover img', e);
 
-  // ==================== 五、详情页及章节读取 ====================
+        const file = imageKey(img);
 
-  function courseData() {
-    const root = $('.list-box');
+        const cid = tidy(
+          e.getAttribute('data-course-id')
+        );
 
-    if (!root) return null;
+        const key = file || (cid ? 'cid:' + cid : '');
 
-    const key = cover($('.right .r-box img.cover', root));
+        const h = hours(
+          text($('.info-box .progress,.progress', e))
+        );
 
-    const h = hours(txt($('.r-box .p-text', root)));
+        const label = text(
+          $('.cover-box span', e)
+        ).match(/^学时数[：:](\d+(?:\.\d+)?)$/);
 
-    const count = +txt($('.catalog .c-title-txt', root))
-      .match(/共(\d+)节/)?.[1];
+        if (
+          !h ||
+          !key ||
+          (
+            label &&
+            Math.round(+label[1] * 100) !== h.b
+          )
+        ) {
+          return null;
+        }
 
-    const items = $$('.catalog .introduce-box > .item', root)
-      .map((el, i) => ({
+        const name =
+          text(
+            $('.course-name,.course-title,.info-box .title', e)
+          ) ||
+          clean(
+            e.getAttribute('data-course-title') ||
+            img?.title ||
+            img?.alt ||
+            e.title
+          );
+
+        const speaker = text(
+          $('.speaker .c-text,.speaker', e)
+        );
+
+        rows.push({
+          key,
+          file,
+          cid,
+          name,
+          speaker,
+          button: img || e,
+          ...h
+        });
+      }
+
+      return {
+        title,
+        goal,
+        n,
+        size,
+        pg,
+        next,
+        more,
+        rows,
+        sig: rows.map(x =>
+          x.key + '@' + x.a + '/' + x.b
+        ).join('|')
+      };
+    },
+
+    disabled(e) {
+      return (
+        !e ||
+        e.disabled ||
+        e.getAttribute('aria-disabled') === 'true' ||
+        e.matches('.ivu-page-disabled,.is-disabled,.disabled')
+      );
+    },
+
+    // 读取详情页、课程总学时及完整章节目录。
+    detail() {
+      const root = $('.list-box');
+
+      if (!root) return null;
+
+      const file = imageKey(
+        $('.right .r-box img.cover', root)
+      );
+
+      const h = hours(
+        text(
+          $('.r-box .p-text,.right .progress .p-text', root)
+        )
+      );
+
+      const count = text(
+        $('.catalog .c-title-txt', root)
+      ).match(/共(\d+)节/);
+
+      const items = all(
+        '.catalog .introduce-box > .item',
+        root
+      ).map((el, i) => ({
         el,
         i,
-        name: txt($('.name', el)),
-        state: chapter(txt($('.i-num', el))),
-        active: el.classList.contains('active')
+        name: text($('.name', el)),
+        label: text($('.i-num', el)),
+        active: el.matches(
+          '.active,.is-active,[aria-current="true"]'
+        )
       }));
 
-    // 平台刚打开详情页时可能暂时显示共0节。
-    if (
-      !key ||
-      !h ||
-      !count ||
-      count !== items.length ||
-      items.some(x => !x.name || !x.state)
-    ) {
-      return null;
+      const cur = items.find(x => x.active);
+
+      if (
+        !h ||
+        !items.length ||
+        (count && +count[1] !== items.length) ||
+        !cur ||
+        items.filter(x => x.active).length !== 1
+      ) {
+        return null;
+      }
+
+      const title = text(
+        $('.course-info .title', root)
+      );
+
+      if (title && title !== cur.name) {
+        return null;
+      }
+
+      for (const item of items) {
+        item.state = mark(item.label);
+
+        if (!item.name || !item.state) {
+          return null;
+        }
+      }
+
+      const name =
+        text(
+          $('.r-box .course-title,.course-info .course-name', root)
+        ) ||
+        titleOf(items);
+
+      return {
+        h,
+        file,
+        name,
+        items,
+        cur,
+        sig: [
+          file,
+          h.a,
+          h.b,
+          cur.i,
+          ...items.map(i => i.name + i.state)
+        ].join('|')
+      };
+    },
+
+    player() {
+      return $('.list-box .play-box,.play-box,#videoPlayer');
     }
+  };
 
-    const active = items.filter(x => x.active);
-
-    if (
-      active.length !== 1 ||
-      active[0].name !== txt($('.course-info .title', root))
-    ) {
-      return null;
-    }
-
-    return {
-      key,
-      h,
-      items,
-      cur: active[0],
-      sig:
-        key + h.a + '|' + active[0].i + '|' +
-        items.map(x => x.name + x.state).join('|')
-    };
-  }
-
-  // ==================== 六、任务持久化 ====================
-
-  /*
-   * 只读写本脚本自己的存储项。
-   * 不读取登录表单、Cookie、Token 或平台认证存储。
-   *
-   * mode:
-   * idle / go / pause / stop / done
-   *
-   * phase:
-   * scan / open / study / check
-   */
-
-  const initial = () => ({
-    mode: 'idle',
-    phase: 'scan',
-    log: [],
-    tries: 0,
-    msg: '请在课程表开始'
-  });
+  // ============================================================
+  // 四、任务持久化与作用域管理
+  // ============================================================
 
   const read = () =>
-    JSON.parse(localStorage.getItem(K) || 'null') || initial();
+    JSON.parse(localStorage.getItem(K) || 'null');
 
   const save = s =>
     localStorage.setItem(K, JSON.stringify(s));
 
-  const log = (s, msg) => {
+  const say = (s, msg) => {
     s.msg = msg;
 
-    s.log = [
-      ...s.log.slice(-17),
-      new Date().toLocaleTimeString() + ' ' + msg
-    ];
+    s.logs = [
+      new Date().toLocaleTimeString() + ' ' + msg,
+      ...s.logs
+    ].slice(0, 18);
+
+    save(s);
   };
 
-  let panel;
-  let ui;
-  let working = false;
+  /*
+   * 防止不同培训班、不同课程之间发生任务串联。
+   * 班级任务通过动态班级标识匹配。
+   * 独立课程任务通过课程标识匹配。
+   */
+  function belongs(p, s) {
+    if (!p.kind || !s || !p.key) {
+      return false;
+    }
+
+    if (s.solo) {
+      return (
+        p.kind === 'course' &&
+        p.cid === s.cid &&
+        p.key === s.scope
+      );
+    }
+
+    if (p.kind === 'list') {
+      return p.key === s.scope;
+    }
+
+    if (s.cid && s.cid !== p.cid) {
+      return false;
+    }
+
+    if (p.cls) {
+      const file = imageKey(
+        $('.list-box .r-box img.cover')
+      );
+
+      if (
+        s.phase === 'open' &&
+        s.file &&
+        file &&
+        file !== s.file
+      ) {
+        return false;
+      }
+
+      return p.key === s.scope;
+    }
+
+    return (
+      !!s.file &&
+      imageKey($('.list-box .r-box img.cover')) === s.file
+    );
+  }
+
+  let muted = true;
+  let error = '';
+  let status = '';
+  let run = null;
+  let claiming = false;
   let leaving = false;
-  let live = null;
-  let activeVideo = null;
-  let wake;
-  let fault = '';
-  let local = '';
-  let userAction = 0;
 
-  const cancelled = Symbol();
+  let timer = 0;
+  let due = Infinity;
+  let dirty = true;
+  let scanAt = 0;
+  let recentTouch = -Infinity;
 
-  const manual = msg => {
-    throw { manual: true, msg };
-  };
+  try {
+    muted = localStorage.getItem(M) !== '0';
+  } catch {
+    error = '无法使用站点存储';
+  }
 
-  const later = msg => {
-    throw { retry: true, msg };
-  };
+  // 统一唤醒调度器，避免多个轮询定时器并存。
+  function wake(ms = 30) {
+    if (leaving || due <= now() + ms) {
+      return;
+    }
 
-  // 用户操作时更新任务版本，防止旧任务继续执行。
-  function control(mode, reset = false) {
-    try {
-      const old = read();
+    clearTimeout(timer);
 
-      if (reset && (route() !== 'list' || old.mode === 'go')) {
+    due = now() + ms;
+    timer = setTimeout(pump, ms);
+  }
+
+  // ============================================================
+  // 五、播放器管理与自动静音
+  // ============================================================
+
+  const Media = {
+    nodes: new Map(),
+    frames: [],
+    blocked: false,
+    v: null,
+    fault: '',
+
+    /*
+     * 静音只操作HTMLMediaElement.muted。
+     * 不修改音量数值、播放位置、播放速率和平台学习记录。
+     * 关闭开关时保留媒体原本的静音状态。
+     */
+    mute(v) {
+      const meta = this.nodes.get(v);
+
+      if (!meta) return;
+
+      if (!muted) {
+        if (meta.changed && v.muted) {
+          v.muted = false;
+        }
+
+        meta.changed = false;
+      } else if (!v.muted) {
+        meta.changed = true;
+        v.muted = true;
+      }
+    },
+
+    // 每个媒体节点只注册一次事件。
+    add(v) {
+      if (this.nodes.has(v)) {
+        this.mute(v);
         return;
       }
 
-      const s = reset ? initial() : old;
+      const m = {
+        changed: false,
+        abort: new AbortController(),
+        buffer: false,
+        manual: false,
+        hidden: false,
+        played: !v.paused,
+        ended: v.ended
+      };
 
-      if (mode === 'go') {
-        if (!navigator.locks) {
-          manual('浏览器不支持 Web Locks');
+      this.nodes.set(v, m);
+
+      const on = e => {
+        const type = e.type;
+
+        if (type === 'loadstart' || type === 'emptied') {
+          m.played = false;
+          m.ended = false;
+          m.buffer = false;
+          m.manual = false;
+          m.hidden = false;
         }
 
         if (
-          !route() ||
-          (
-            route() !== 'list' &&
-            (!s.key || (s.cid && s.cid !== route()))
-          )
+          /^(play|playing|loadstart|loadedmetadata|volumechange|canplay)$/
+            .test(type)
         ) {
-          manual('请回到目标班级课程表操作');
+          this.mute(v);
         }
 
-        s.tries = 0;
+        if (type === 'playing') {
+          m.played = true;
+          m.buffer = false;
+          m.manual = false;
+          m.hidden = false;
+          m.ended = false;
+        }
 
-        if (route() === 'list') {
-          s.phase = 'scan';
-          s.cid = '';
-        } else {
-          s.phase = 'study';
+        if (
+          (type === 'waiting' || type === 'stalled') &&
+          v.readyState < 3
+        ) {
+          m.buffer = true;
+        }
+
+        if (type === 'pause' && !v.ended) {
+          m.manual = now() - recentTouch < 2200;
+          m.hidden = document.hidden;
+        }
+
+        if (type === 'ended') {
+          m.ended = true;
+        }
+
+        wake();
+      };
+
+      for (const ev of [
+        'loadstart',
+        'emptied',
+        'play',
+        'playing',
+        'loadedmetadata',
+        'canplay',
+        'volumechange',
+        'waiting',
+        'stalled',
+        'pause',
+        'ended',
+        'error'
+      ]) {
+        v.addEventListener(ev, on, {
+          signal: m.abort.signal
+        });
+      }
+
+      this.mute(v);
+    },
+
+    /*
+     * 扫描播放器区域。
+     * 支持原生video、audio、Video.js、同源iframe及开放Shadow DOM。
+     */
+    refresh(p) {
+      const root =
+        p.kind === 'course' &&
+        Site.player();
+
+      const seen = new Set();
+
+      this.frames = [];
+      this.blocked = false;
+      this.fault = '';
+
+      const visit = r => {
+        if (r.matches?.('video,audio')) {
+          seen.add(r);
+        }
+
+        for (const el of all('*', r)) {
+          if (el.matches('video,audio')) {
+            seen.add(el);
+          }
+
+          if (el.shadowRoot) {
+            visit(el.shadowRoot);
+          }
+
+          if (el.matches('iframe') && shown(el)) {
+            let d;
+
+            try {
+              d = el.contentDocument;
+            } catch {
+              d = null;
+            }
+
+            if (!d) {
+              this.blocked = true;
+            } else {
+              this.frames.push(d);
+              visit(d);
+            }
+          }
+        }
+      };
+
+      if (root) {
+        visit(root);
+      }
+
+      // 播放器更换时释放旧节点及其全部事件。
+      for (const [v, m] of this.nodes) {
+        if (!seen.has(v)) {
+          m.abort.abort();
+          this.nodes.delete(v);
         }
       }
 
-      s.mode = mode;
-      s.id = crypto.randomUUID();
-
-      log(s, {
-        go: reset ? '开始核查' : '继续核查',
-        pause: '已手动暂停',
-        stop: '已停止'
-      }[mode]);
-
-      save(s);
-
-      if (mode !== 'go') {
-        activeVideo?.pause();
-      } else {
-        userAction = 0;
+      for (const v of seen) {
+        this.add(v);
       }
 
-      fault = '';
-      wake?.();
-      render();
+      const list = [...seen].filter(shown);
 
-      // 开始时刷新课程表，获取最新平台记录。
-      if (mode === 'go' && route() === 'list') {
-        reload();
+      if (!list.length && seen.size === 1) {
+        list.push(...seen);
       }
-    } catch (e) {
-      fault = e.msg || '无法保存任务，请检查浏览器站点存储权限';
-      render();
+
+      this.v = list.length === 1
+        ? list[0]
+        : null;
+
+      if (this.blocked) {
+        this.fault = '跨域播放器无法核查，请手动学习';
+      } else if (list.length > 1) {
+        this.fault = '多个播放器同时可见，请手动选择';
+      }
+
+      dirty = false;
+      scanAt = now() + 6000;
+    },
+
+    preference(value) {
+      muted = value;
+
+      for (const v of this.nodes.keys()) {
+        this.mute(v);
+      }
+    }
+  };
+
+  // 在页面初始化早期捕获播放器加载事件，尽早执行静音。
+  function early(e) {
+    const v = e.target;
+
+    if (
+      v?.matches?.('video,audio') &&
+      v.closest('.play-box,#videoPlayer') &&
+      Site.route().kind === 'course'
+    ) {
+      Media.add(v);
+
+      dirty = true;
+      wake(0);
     }
   }
 
-  // ==================== 七、悬浮控制面板 ====================
+  for (const ev of [
+    'loadstart',
+    'play',
+    'loadedmetadata'
+  ]) {
+    document.addEventListener(ev, early, true);
+  }
 
-  function mount() {
-    panel = document.createElement('div');
+  // ============================================================
+  // 六、悬浮控制面板
+  // ============================================================
 
-    panel.style.cssText =
-      'position:fixed;right:12px;bottom:12px;' +
+  let host;
+  let ui;
+  let oldTitle = '';
+
+  function panel() {
+    host = document.createElement('div');
+
+    host.style.cssText =
+      'position:fixed;' +
+      'right:12px;' +
+      'bottom:12px;' +
       'z-index:2147483646';
 
-    // 使用独立 Shadow DOM，避免影响原网站样式。
-    ui = panel.attachShadow({ mode: 'closed' });
+    ui = host.attachShadow({
+      mode: 'closed'
+    });
 
     ui.innerHTML = `
       <style>
         section {
-          width: min(334px, 90vw);
-          max-height: 75vh;
+          width: min(340px, 88vw);
+          max-height: 76vh;
           overflow: auto;
-          background: #152437;
-          color: #f5f8ff;
-          font: 13px/1.65 system-ui;
-          padding: 12px;
-          border-radius: 12px;
-          box-shadow: 0 5px 22px #0004;
+          background: #142539;
+          color: #eff7ff;
+          border-radius: 13px;
+          padding: 13px;
+          box-shadow: 0 4px 22px #0004;
+          font: 13px/1.6 system-ui;
           text-align: left;
         }
+
         button {
-          cursor: pointer;
           border: 0;
-          background: #d9edff;
-          color: #143454;
           border-radius: 6px;
           padding: 5px 10px;
+          background: #d7ecff;
+          color: #103651;
+          cursor: pointer;
           margin: 3px;
         }
+
         button:disabled {
-          opacity: .42;
+          opacity: .43;
           cursor: default;
         }
+
         b {
-          color: #84ead3;
+          color: #80ebd2;
         }
-        pre {
-          font: 12px/1.5 system-ui;
+
+        aside {
+          color: #ffda91;
+        }
+
+        p, pre {
           white-space: pre-wrap;
-          max-height: 122px;
-          overflow: auto;
-          background: #0e192b;
-          padding: 6px;
+          overflow-wrap: anywhere;
           margin: 6px 0;
         }
-        article {
-          overflow-wrap: anywhere;
+
+        pre {
+          max-height: 124px;
+          overflow: auto;
+          font: 12px/1.5 system-ui;
+          background: #0b1728;
+          padding: 7px;
         }
-        aside {
-          color: #ffdb98;
-        }
-        section.mini {
+
+        section.small {
           width: auto;
         }
-        section.mini article {
+
+        .small article {
           display: none;
         }
+
+        label {
+          cursor: pointer;
+        }
+
+        input {
+          accent-color: #32c6a0;
+          vertical-align: middle;
+        }
+
+        #stop {
+          background: #ffd9d7;
+          color: #842c29;
+        }
+
+        #start, #resume {
+          background: #a7eddc;
+          color: #104939;
+        }
       </style>
+
       <section>
         <b></b>
         <button id="fold">收起</button>
+
         <article>
-          <div></div>
+          <label>
+            <input type="checkbox">
+            自动静音
+          </label>
+
+          <p></p>
           <aside></aside>
+
           <button id="start">开始</button>
           <button id="pause">暂停</button>
           <button id="resume">继续</button>
           <button id="stop">停止</button>
+
           <pre></pre>
         </article>
       </section>
@@ -514,1179 +1025,1590 @@
 
     $('#fold', ui).onclick = e => {
       e.target.textContent =
-        $('section', ui).classList.toggle('mini')
+        $('section', ui).classList.toggle('small')
           ? '展开'
           : '收起';
     };
 
-    $('#start', ui).onclick = () => control('go', true);
-    $('#pause', ui).onclick = () => control('pause');
-    $('#resume', ui).onclick = () => control('go');
-    $('#stop', ui).onclick = () => control('stop');
+    $('input', ui).onchange = e => {
+      Media.preference(e.target.checked);
 
-    document.documentElement.append(panel);
+      try {
+        localStorage.setItem(M, muted ? '1' : '0');
+      } catch {
+        error = '静音设置无法持久化';
+      }
+
+      wake(0);
+    };
+
+    for (const k of [
+      'start',
+      'pause',
+      'resume',
+      'stop'
+    ]) {
+      $('#' + k, ui).onclick = () => control(k);
+    }
+
+    document.documentElement.append(host);
   }
 
-  function render() {
-    const r = route();
+  function draw(p, s) {
+    const mine = belongs(p, s);
 
-    if (!r) {
-      if (panel) panel.hidden = true;
+    const warn =
+      mine &&
+      s.mode === 'pause';
+
+    // 后台出现人工处理要求时，通过标签标题提示。
+    if (warn && !oldTitle) {
+      oldTitle = document.title;
+      document.title = '【待处理】' + oldTitle;
+    }
+
+    if (!warn && oldTitle) {
+      if (document.title === '【待处理】' + oldTitle) {
+        document.title = oldTitle;
+      }
+
+      oldTitle = '';
+    }
+
+    if (!p.kind) {
+      if (host) host.hidden = true;
       return;
     }
 
-    if (!panel) mount();
+    if (!host) panel();
 
-    panel.hidden = false;
+    host.hidden = false;
 
-    let s;
+    const set = (q, v) => {
+      const e = $(q, ui);
 
-    try {
-      s = read();
-    } catch {
-      s = initial();
-      fault = '站点存储不可用';
-    }
-
-    const on = s.mode === 'go';
-
-    const put = (q, t) => {
-      const el = $(q, ui);
-      if (el.textContent !== t) el.textContent = t;
+      if (e.textContent !== v) {
+        e.textContent = v;
+      }
     };
 
-    put(
-      'b',
-      '青川学习 · ' + ({
-        go: '运行中',
-        pause: '待处理',
-        stop: '已停止',
-        done: '已完成',
-        idle: '就绪'
-      }[s.mode])
+    const x = mine ? s : {};
+    const v = Media.v;
+
+    const stats = x.total
+      ? '已完成 ' + x.done + '/' + x.total + ' 门 · ' +
+        x.sum / 100 + '/' + x.all / 100 +
+        ' 学时（' +
+        (100 * x.sum / x.all).toFixed(1) +
+        '%）\n'
+      : '';
+
+    const goal = x.goal
+      ? '班级进度 ' +
+        x.goal.a / 100 + '/' +
+        x.goal.b / 100 +
+        ' 学时\n'
+      : '';
+
+    const title = text(
+      $('.course-info .title')
     );
 
-    const v = activeVideo;
+    const mode = {
+      go: '运行中',
+      pause: '待处理',
+      stop: '已停止',
+      done: '已完成'
+    }[x.mode] || '就绪';
 
-    const line = s.total
-      ? '课程 ' + s.done + '/' + s.total + ' 门 · ' +
-        s.sum / 100 + '/' + s.all / 100 +
-        ' 学时（' + (100 * s.sum / s.all).toFixed(1) + '%）' +
-        '\n班级指标 ' + s.goal.a / 100 + '/' +
-        s.goal.b / 100 + ' 学时'
-      : '等待扫描课程表';
+    set('b', '学院助手 · ' + mode);
 
-    $('article div', ui).style.whiteSpace = 'pre-line';
+    $('input', ui).checked = muted;
 
-    put(
-      'article div',
-      line +
-      '\n课程 ' + (s.title || '—') +
-      '\n小节 ' + (s.section || '—') +
+    set(
+      'p',
+      stats +
+      goal +
+      '课程 ' + (x.title || title || '—') +
+      '\n章节 ' + (title || x.section || '—') +
       '\n视频 ' +
-      (v ? fmt(v.currentTime) + ' / ' + fmt(v.duration) : '—')
-    );
-
-    put('aside', fault || (on && local) || s.msg);
-
-    put('pre', s.log.slice().reverse().join('\n'));
-
-    $('#start', ui).disabled = on || r !== 'list';
-    $('#resume', ui).disabled = s.mode !== 'pause';
-    $('#pause', ui).disabled = !on;
-    $('#stop', ui).disabled = !on && s.mode !== 'pause';
-  }
-
-  // ==================== 八、人工交互与安全检查 ====================
-
-  /*
-   * 普通续播倒计时交由站点自行处理。
-   * 不点击身份验证、在场确认、签到、答题等弹窗。
-   * 无法识别的可见弹窗一律暂停。
-   */
-  function overlay(doc = document) {
-    const sel =
-      '.ivu-modal-wrap,.ivu-modal-mask,' +
-      '.el-dialog__wrapper,.el-message-box__wrapper,' +
-      '.v-modal,[aria-modal="true"],dialog[open],' +
-      '.ivu-drawer-wrap,.el-overlay,' +
-      '[role="alertdialog"],[role="dialog"]';
-
-    const boxes = $$(sel, doc).filter(visible);
-
-    const alerts = $$(
-      '.ivu-message-notice,.el-message,' +
-      '.ivu-notice-notice,[role="alert"]',
-      doc
-    ).filter(visible).map(txt).join('');
-
-    if (
-      /登录|认证|验证|签到|确认|人脸|答题|超时|访问限制|多端|重复播放|禁止/
-        .test(alerts)
-    ) {
-      manual('平台有提示，请本人查看并处理后继续');
-    }
-
-    if (!boxes.length) return false;
-
-    const dialogs = boxes.filter(e =>
-      !e.matches('.ivu-modal-mask') &&
-      !boxes.some(outer =>
-        outer !== e && outer.contains(e)
+      (
+        v
+          ? time(v.currentTime) +
+            ' / ' +
+            time(v.duration) +
+            (v.muted ? ' · 静音' : '')
+          : '—'
       )
     );
 
-    // 弹窗过渡动画期间暂时等待。
-    if (!dialogs.length) return true;
+    set(
+      'aside',
+      error ||
+      (!p.key && '等待可识别的班级或课程标识') ||
+      (run && status) ||
+      x.msg ||
+      Media.fault ||
+      (
+        s?.mode === 'go'
+          ? '开始新任务将替换另一项任务'
+          : p.kind === 'list'
+            ? '按课程表顺序核查全部课程'
+            : '可单独学习当前课程'
+      )
+    );
 
-    if (
-      dialogs.length === 1 &&
-      dialogs[0].matches('.ivu-modal-wrap.error-modal') &&
-      /^系统提示是否从(?:\d+小时)?\d+分\d+秒继续播放[?？]取消确定[（(]\d+[）)]$/
-        .test(
-          (dialogs[0].innerText || '')
-            .replace(/[\s\uE000-\uF8FF]/g, '')
-        )
-    ) {
-      return true;
-    }
+    set(
+      'pre',
+      (x.logs || []).join('\n')
+    );
 
-    manual('有弹窗或确认要求，请本人处理，再点继续');
+    $('#start', ui).disabled =
+      !p.key || x.mode === 'go';
+
+    $('#resume', ui).disabled =
+      !warn;
+
+    $('#pause', ui).disabled =
+      x.mode !== 'go';
+
+    $('#stop', ui).disabled =
+      !warn && x.mode !== 'go';
   }
 
-  // 所有异步阶段共用运行条件检查。
-  function guard(s) {
-    const cur = read();
+  // ============================================================
+  // 七、任务控制与锁释放
+  // ============================================================
 
-    if (
-      s.id !== cur.id ||
-      cur.mode !== 'go' ||
-      leaving
-    ) {
-      throw cancelled;
-    }
+  function release() {
+    const r = run;
 
-    if (route() !== live) {
-      manual('已离开目标页，请检查登录状态或返回班级');
-    }
+    run = null;
+    status = '';
 
-    // 站点可能在目录稳定前自行播放。
-    // 先绑定原生视频，以便暂停及保护待核实章节。
-    if (
-      live !== 'list' &&
-      cover($('.list-box .right .r-box img.cover')) === s.key
-    ) {
-      const v = $('.play-box #videoPlayer video');
-
-      if (v) {
-        bind(v);
-
-        if (s.pending && !v.paused) {
-          v.pause();
-        }
-      }
-    }
-
-    if (document.hidden) {
-      manual('页面已转入后台，请回到学习页继续');
-    }
-
-    if (navigator.onLine === false) {
-      later('网络已断开');
-    }
-
-    if (overlay()) return false;
-
-    return !$$('.el-loading-mask,.ivu-spin-fix').some(visible);
-  }
-
-  // ==================== 九、异步等待与动态唤醒 ====================
-
-  const sleep = ms => new Promise(resolve => {
-    const finish = () => {
-      clearTimeout(timer);
-      wake = null;
-      resolve();
-    };
-
-    const timer = setTimeout(finish, ms);
-
-    wake = finish;
-  });
-
-  /*
-   * MutationObserver 或视频事件能提前唤醒等待。
-   * 仍保留低频轮询，兼容不会引起DOM变化的媒体状态。
-   */
-  async function wait(
-    s,
-    fn,
-    why,
-    timeout = C.load,
-    stable = C.settle
-  ) {
-    let last = '';
-    let since = 0;
-
-    const end = now() + timeout;
-
-    local = why;
-
-    while (now() < end) {
-      const v = guard(s) && fn();
-
-      if (v) {
-        const sig = v.sig || 'ok';
-
-        if (last !== sig) {
-          last = sig;
-          since = now();
-        }
-
-        if (now() - since >= stable) {
-          return v;
-        }
-      } else {
-        last = '';
-      }
-
-      await sleep(450);
-    }
-
-    if (overlay()) {
-      manual('续播窗口未消失，请手动处理');
-    }
-
-    later(why + '超时');
-  }
-
-  function record(s, msg) {
-    log(s, msg);
-    save(s);
-    render();
+    r?.unlock();
   }
 
   function reload() {
     leaving = true;
+
+    release();
+
     location.reload();
   }
 
-  // ==================== 十、课程扫描与切换 ====================
+  function control(k) {
+    try {
+      const p = Site.route();
+      const prev = read();
 
-  async function list(s) {
-    // 课程完成后重新加载列表，防止读取旧缓存。
-    if (s.phase === 'check' || s.phase === 'study') {
+      if (!navigator.locks) {
+        fail('需要支持 Web Locks 的浏览器');
+      }
+
+      if (
+        !p.key ||
+        (k !== 'start' && !belongs(p, prev))
+      ) {
+        return;
+      }
+
+      const solo = p.kind === 'course';
+
+      const s = k === 'start'
+        ? {
+            scope: p.key,
+            solo,
+            cls: p.cls,
+            cid: p.cid || '',
+            home: p.home || '',
+            name: p.name || '',
+            logs: [],
+            tries: 0
+          }
+        : prev;
+
+      // 每次控制操作生成新版本，旧异步请求随即失效。
+      s.id = crypto.randomUUID();
+
+      if (k === 'pause' || k === 'stop') {
+        s.mode = k;
+
+        Media.v?.pause();
+
+        say(
+          s,
+          k === 'pause'
+            ? '已手动暂停'
+            : '已停止'
+        );
+      } else {
+        s.mode = 'go';
+        s.tries = 0;
+        s.phase = solo ? 'study' : 'scan';
+
+        if (!solo) s.cid = '';
+
+        recentTouch = -Infinity;
+
+        const m = Media.nodes.get(Media.v);
+
+        if (m) {
+          m.manual = false;
+          m.hidden = false;
+          m.played = !Media.v.paused;
+          m.buffer = false;
+        }
+
+        say(
+          s,
+          k === 'start'
+            ? '开始核查'
+            : '恢复任务，重新核对进度'
+        );
+      }
+
+      error = '';
+
+      release();
+
+      if (s.mode === 'go' && !solo) {
+        reload();
+      } else {
+        wake(0);
+      }
+    } catch (e) {
+      error = e.msg || '任务存储不可用';
+      wake();
+    }
+  }
+
+  // ============================================================
+  // 八、状态机及跨标签页互斥
+  // ============================================================
+
+  function enter(r, stage) {
+    r.stage = stage;
+    r.since = r.t;
+    r.sig = '';
+    r.stableAt = r.t;
+  }
+
+  // 多次观察一致的数据后才允许执行下一步。
+  function stable(r, sig) {
+    if (r.sig !== sig) {
+      r.sig = sig;
+      r.stableAt = r.t;
+      return false;
+    }
+
+    return r.t - r.stableAt >= C.settle;
+  }
+
+  function limit(r, ms, msg) {
+    if (r.t - r.since > ms) {
+      fail(msg, true);
+    }
+  }
+
+  function claim(p, s) {
+    if (
+      claiming ||
+      leaving ||
+      document.hidden ||
+      !navigator.locks ||
+      !belongs(p, s) ||
+      s.mode !== 'go'
+    ) {
+      return;
+    }
+
+    if (
+      p.kind === 'course' &&
+      !['open', 'study'].includes(s.phase)
+    ) {
+      return;
+    }
+
+    if (
+      p.kind === 'list' &&
+      s.phase === 'open' &&
+      Date.now() < s.until
+    ) {
+      return;
+    }
+
+    claiming = true;
+
+    navigator.locks.request(
+      K,
+      { ifAvailable: true },
+
+      lock => {
+        const a = read();
+        const q = Site.route();
+
+        if (
+          !lock ||
+          leaving ||
+          document.hidden ||
+          !a ||
+          a.id !== s.id ||
+          a.mode !== 'go' ||
+          a.phase !== s.phase ||
+          !belongs(q, a) ||
+          q.kind !== p.kind
+        ) {
+          return;
+        }
+
+        return new Promise(unlock => {
+          run = {
+            s: a,
+            unlock,
+            kind: q.kind,
+            cid: q.cid,
+
+            // 有效观察时间。
+            t: 0,
+            last: now(),
+            since: 0,
+
+            stage: q.kind === 'list'
+              ? 'scan'
+              : 'detail',
+
+            rows: new Map(),
+            expected: 1,
+            flips: 0,
+            hidden: false,
+            offline: false,
+            plays: 0
+          };
+
+          wake(0);
+        });
+      }
+    ).catch(() => {
+      error = '不能取得任务锁，请核对浏览器权限';
+    }).finally(() => {
+      claiming = false;
+      wake(1800);
+    });
+  }
+
+  // ============================================================
+  // 九、通用课程表扫描
+  // ============================================================
+
+  function scan(r, p) {
+    const s = r.s;
+
+    if (s.phase === 'open') {
+      fail('课程页未接手，请允许本站弹窗后继续');
+    }
+
+    if (
+      s.phase === 'study' ||
+      s.phase === 'check'
+    ) {
       s.phase = 'scan';
       s.cid = '';
+
       save(s);
       reload();
       return;
     }
 
-    await wait(
-      s,
-      () => txt($('.class-info .title-box .fw_bold')) === C.name,
-      '等待目标班级'
+    const check = r.stage === 'credit';
+
+    status = check
+      ? '等待列表学时同步'
+      : '正在核查第 ' + r.expected + ' 页';
+
+    limit(
+      r,
+      check ? C.sync : C.load,
+      check
+        ? '列表学时尚未同步'
+        : '课程表不完整或分页超时'
     );
 
-    if (txt($('.class-detail-box .status')) !== '进行中') {
-      manual('班级当前不在进行中');
-    }
+    const page = Site.page();
 
-    const first = await wait(
-      s,
-      () => pageData(),
-      '等候课程表，请保持筛选为全部'
-    );
-
-    if (first.n !== 1) {
-      later('需从第一页重新核对');
-    }
-
-    let p = first;
-
-    // 本班实测支持每页24条，优先扩大显示容量。
+    /*
+     * 实站翻页时先改变页码，再异步刷新卡片。
+     * 防止旧课程被当做下一页新数据。
+     */
     if (
-      p.more &&
-      p.size < 24 &&
-      $('.ivu-select-selection', p.pg)
+      !page ||
+      page.n !== r.expected ||
+      page.sig === r.old
     ) {
-      $('.ivu-select-selection', p.pg).click();
-
-      const opt = await wait(
-        s,
-        () => $$('.ivu-select-item', first.pg)
-          .find(e => visible(e) && txt(e) === '24条/页'),
-        '等待分页选项',
-        8000,
-        100
-      );
-
-      opt.click();
-
-      p = await wait(s, () => {
-        const d = pageData();
-
-        return (
-          d?.size === 24 &&
-          d.n === 1 &&
-          d.rows.length > first.rows.length &&
-          d
-        );
-      }, '等待24条视图');
+      r.sig = '';
+      return;
     }
 
-    const size = p.size;
-    const rows = [];
-    const seen = new Set();
+    if (s.name && s.name !== page.title) {
+      fail('班级标题发生变化');
+    }
 
-    let target;
+    if (
+      !stable(
+        r,
+        page.n + '|' + page.sig + '|' + page.more
+      )
+    ) {
+      return;
+    }
 
-    // 即使将来课程数量超过24门，也继续遍历其他页面。
-    for (;;) {
-      for (const row of p.rows) {
-        if (seen.has(row.key)) {
-          later('多页重复或重复封面，停止选课');
+    if (check) {
+      if (
+        page.rows.some(x =>
+          x.key === s.verify &&
+          x.done
+        )
+      ) {
+        reload();
+      }
+
+      return;
+    }
+
+    function turn(btn, n) {
+      if (Site.disabled(btn)) {
+        fail('分页控件不可用');
+      }
+
+      r.expected = n;
+      r.old = page.sig;
+
+      enter(r, r.stage);
+
+      btn.click();
+    }
+
+    if (r.stage === 'scan') {
+      s.name = page.title;
+
+      if (
+        r.size !== undefined &&
+        r.size !== page.size
+      ) {
+        fail('分页容量已更改，请重新扫描');
+      }
+
+      r.size = page.size;
+
+      for (const x of page.rows) {
+        if (r.rows.has(x.key)) {
+          fail('课程标识重复，无法安全区分');
         }
 
-        seen.add(row.key);
-        rows.push(row);
+        r.rows.set(x.key, {
+          a: x.a,
+          b: x.b,
+          done: x.done
+        });
 
-        if (!row.done && !target) {
-          target = {
-            ...row,
-            n: p.n,
-            sig: p.sig
+        if (!x.done && !r.first) {
+          r.first = {
+            key: x.key,
+            page: page.n,
+            sig: page.sig
           };
         }
       }
 
-      if (!p.more) break;
+      if (page.more) {
+        if (page.n >= C.pages) {
+          fail('超过分页安全上限');
+        }
 
-      if (p.n >= C.maxPages) {
-        manual('页数超出限制');
+        return turn(
+          page.next,
+          page.n + 1
+        );
       }
 
-      const old = p;
+      const rows = [...r.rows.values()];
 
-      p.next.click();
+      Object.assign(s, {
+        total: rows.length,
+        done: rows.filter(x => x.done).length,
+        sum: rows.reduce((n, x) => n + x.a, 0),
+        all: rows.reduce((n, x) => n + x.b, 0),
+        goal: page.goal
+      });
 
-      // 网页会先更新页码，再异步更新课程。
-      // 页码及卡片内容必须同时变化。
-      p = await wait(s, () => {
-        const d = pageData();
+      say(
+        s,
+        '课程表已修满 ' +
+        s.done + '/' + s.total + ' 门'
+      );
 
-        return (
-          d?.n === old.n + 1 &&
-          d.size === size &&
-          d.sig !== old.sig &&
-          d
-        );
-      }, '等待下一页');
-    }
+      // 已完成课程返回列表后必须再次核实。
+      if (s.verify) {
+        if (!r.rows.get(s.verify)?.done) {
+          enter(r, 'credit');
+          return;
+        }
 
-    Object.assign(s, {
-      total: rows.length,
-      done: rows.filter(x => x.done).length,
-      goal: p.goal,
-      sum: rows.reduce((n, r) => n + r.a, 0),
-      all: rows.reduce((n, r) => n + r.b, 0)
-    });
+        s.verify = '';
+        s.tries = 0;
+        s.pending = null;
 
-    record(s, '已核对 ' + s.done + '/' + s.total + ' 门修满');
-
-    // 详情页显示完成后，还必须在班级课程表再次核实。
-    if (s.verify) {
-      if (!rows.find(x => x.key === s.verify)?.done) {
-        await wait(
-          s,
-          () => pageData()?.rows.some(
-            x => x.key === s.verify && x.done
-          ),
-          '等待课程学时回写',
-          C.sync
-        );
-
-        s.phase = 'scan';
         save(s);
-        reload();
+      }
+
+      if (!r.first) {
+        if (page.goal && !page.goal.done) {
+          fail('课程已满，但班级指标尚未确认', true);
+        }
+
+        s.mode = 'done';
+        s.title = '';
+        s.section = '';
+
+        say(s, '已核实课程表全部学时');
+
+        release();
         return;
       }
 
-      s.verify = '';
-      s.tries = 0;
-      s.pending = null;
+      enter(r, 'back');
     }
 
-    // 用户要求核实全部课程，因此不会仅因达到50学时就结束。
-    if (!target) {
-      if (!p.goal.done) {
-        later('所有卡片已满，但班级汇总未达标');
-      }
+    // 返回第一门未完成课程所在页。
+    const target = r.first;
 
-      Object.assign(s, {
-        mode: 'done',
-        title: '',
-        section: '',
-        key: '',
-        pending: null
-      });
+    if (target.page !== page.n) {
+      const jump = all(
+        '.ivu-page-item,.el-pager li.number',
+        page.pg
+      ).find(e => +text(e) === target.page);
 
-      record(s, '已核实全部课程学时及班级指标');
-      return;
+      return jump
+        ? turn(jump, target.page)
+        : turn(
+            $('.ivu-page-prev,.btn-prev', page.pg),
+            page.n - 1
+          );
     }
 
-    // 若目标课程不在末页，返回已核对的目标页。
-    if (p.n !== target.n) {
-      const link = $$('.ivu-page-item', p.pg)
-        .find(e => +txt(e) === target.n);
+    const row = page.rows.find(
+      x => x.key === target.key
+    );
 
-      if (link) {
-        link.click();
-      } else {
-        while (p.n > target.n) {
-          const prev = $('.ivu-page-prev', p.pg);
-          const old = p;
-
-          if (!prev || prev.classList.contains('ivu-page-disabled')) {
-            later('无法返回目标页');
-          }
-
-          prev.click();
-
-          p = await wait(s, () => {
-            const d = pageData();
-
-            return (
-              d?.n === old.n - 1 &&
-              d.sig !== old.sig &&
-              d
-            );
-          }, '等待上一页');
-        }
-      }
+    if (
+      !row ||
+      row.done ||
+      page.sig !== target.sig ||
+      !row.button?.isConnected
+    ) {
+      fail('开课前数据改变，需重新扫描', true);
     }
 
-    // 开课前最后一次核对完整页面内容。
-    p = await wait(s, () => {
-      const d = pageData();
-
-      return (
-        d?.n === target.n &&
-        d.size === size &&
-        d.sig === target.sig &&
-        d
-      );
-    }, '开课前复核');
-
-    const row = p.rows.find(x => x.key === target.key);
-
-    if (!row || row.done || !row.img.isConnected) {
-      later('课程进度发生变化');
-    }
-
-    if (s.key !== row.key) {
+    if (row.key !== s.key) {
       s.pending = null;
       s.tries = 0;
     }
 
     Object.assign(s, {
       key: row.key,
-      title: row.name,
+      file: row.file,
+      cid: row.cid,
       b: row.b,
+      title:
+        row.name ||
+        row.speaker ||
+        '待详情页读取',
       section: '',
-      cid: '',
       phase: 'open',
-      until: now() + C.open
+      until: Date.now() + C.open
     });
 
-    record(
+    say(
       s,
-      '等待课程页接手，如被拦截请手动打开「' + row.name + '」'
+      '等待课程页接手，被拦截时可手动打开 ' +
+      s.title
     );
 
-    local = '';
+    // 释放列表页执行权，交给即将打开的课程页。
+    release();
 
-    // 使用网站原有课程卡片点击入口。
-    row.img.click();
+    // 通过平台原生入口进入课程。
+    row.button.click();
   }
 
-  // ==================== 十一、视频查找与事件监听 ====================
+  // ============================================================
+  // 十、视频播放状态管理
+  // ============================================================
 
-  function video() {
-    const root = $('.list-box .play-box');
+  function playback(r, d) {
+    const v = Media.v;
+    const s = r.s;
+    const m = Media.nodes.get(v);
 
-    if (!root) return null;
+    status = '等待当前播放器';
 
-    const found = [];
-
-    function walk(r) {
-      if (r.nodeType === 9 && overlay(r)) return;
-
-      for (const e of $$('video', r)) {
-        if (visible(e)) found.push(e);
-      }
-
-      // 支持同源iframe，跨域时遵守浏览器权限边界。
-      for (const f of $$('iframe', r).filter(visible)) {
-        let d;
-
-        try {
-          d = f.contentDocument;
-        } catch {
-          d = null;
-        }
-
-        if (!d) {
-          manual('跨域播放器，请手动学习');
-        }
-
-        walk(d);
-      }
-
-      // 支持开放的Shadow DOM。
-      for (const e of $$('*', r)) {
-        if (e.shadowRoot) walk(e.shadowRoot);
-      }
+    if (Media.fault) {
+      fail(Media.fault);
     }
 
-    walk(root);
-
-    if (found.length > 1) {
-      manual('发现多个播放器，请核对');
+    if (!v || !m) {
+      limit(r, C.load, '没有找到受支持的媒体元素');
+      return;
     }
 
-    return found[0] || null;
-  }
-
-  const events = [
-    'ended',
-    'error',
-    'waiting',
-    'stalled',
-    'playing',
-    'pause',
-    'loadedmetadata'
-  ];
-
-  let buffered = 0;
-
-  function releaseVideo() {
-    if (!activeVideo) return;
-
-    for (const event of events) {
-      activeVideo.removeEventListener(event, signal);
-    }
-
-    activeVideo = null;
-  }
-
-  function signal(e) {
-    if (e.type === 'waiting' || e.type === 'stalled') {
-      buffered = now();
-    }
-
-    if (e.type === 'playing') {
-      buffered = 0;
-    }
-
-    wake?.();
-  }
-
-  function bind(v) {
-    if (activeVideo === v) return;
-
-    releaseVideo();
-
-    activeVideo = v;
-    buffered = 0;
-
-    for (const event of events) {
-      v.addEventListener(event, signal);
-    }
-  }
-
-  // ==================== 十二、课程及章节状态判断 ====================
-
-  function verified(s) {
-    const d = courseData();
-
-    if (!d) return null;
-
-    if (d.key !== s.key || d.h.b !== s.b) {
-      manual('封面或学时不符，请回班级复核');
-    }
-
-    return d;
-  }
-
-  function choose(d, pending) {
-    // 上一小节播放结束但尚未入账时禁止直接重播或跳过。
-    if (pending) {
-      const item = d.items[pending.i];
-
-      if (item?.name !== pending.name) {
-        manual('目录已经变化，请核查原小节');
+    if (v.error) {
+      if (v.error.code === 4) {
+        fail('媒体格式或来源不支持');
       }
 
-      if (item.state !== 'done') {
-        return 'sync';
-      }
+      fail('媒体错误 ' + v.error.code, true);
     }
 
-    if (d.items.every(x => x.state === 'done')) {
-      return d.h.done ? 'return' : 'sync';
+    // 播放器被网站重新创建时重置旧媒体观察状态。
+    if (r.video !== v) {
+      r.request = null;
+      r.playError = '';
+
+      r.video = v;
+      r.pos = v.currentTime;
+      r.progress = r.t;
+      r.pausedAt = null;
     }
 
-    if (d.h.done) {
-      return 'sync';
+    if (
+      v.ended ||
+      m.ended ||
+      d.cur.state === 'sync'
+    ) {
+      s.pending = {
+        i: d.cur.i,
+        name: d.cur.name,
+        ended: !!(v.ended || m.ended)
+      };
+
+      say(s, '视频进入完成核实阶段，等待目录确认');
+
+      enter(r, 'sync');
+      return;
     }
 
-    const item = d.items.find(x => x.state !== 'done');
+    if (
+      !v.paused &&
+      Math.abs(v.currentTime - r.pos) > 0.04
+    ) {
+      r.pos = v.currentTime;
+      r.progress = r.t;
+      r.pausedAt = null;
+      m.played = true;
+    }
 
-    return item.state === 'sync' ? 'sync' : item;
-  }
-
-  // ==================== 十三、视频播放与异常恢复 ====================
-
-  async function watch(s, item) {
-    let v = null;
-    let last = -1;
-    let moved = now();
-    let played = false;
-    let attempts = 0;
-    let paused = 0;
-    let audit = 0;
-    let busy = 0;
-
-    for (;;) {
-      const ready = guard(s);
-      const d = ready && verified(s);
-
-      if (!d) {
-        busy ||= now();
-
-        if (now() - busy > C.load) {
-          later('播放器或页面长时间未就绪');
-        }
-
-        await sleep(600);
-        continue;
+    if (r.playError) {
+      if (r.playError === 'NotAllowedError') {
+        fail('浏览器拒绝自动播放，请手动播放后继续');
       }
 
-      busy = 0;
+      fail('播放请求未完成，需重新加载', true);
+    }
 
-      const current = d.items[item.i];
+    if (
+      r.request &&
+      r.t - r.request.at > 15000
+    ) {
+      fail('播放器无响应', true);
+    }
 
-      if (current?.name !== item.name) {
-        manual('小节发生变化');
-      }
+    if (v.paused && !v.seeking) {
+      r.pausedAt ??= r.t;
 
-      // 平台明确标记小节完成后才允许进入下一阶段。
-      if (current.state === 'done') {
-        return;
-      }
+      status = '等待播放器恢复';
 
-      if (d.cur.i !== item.i) {
-        manual('当前小节改变，原小节尚未确认完成');
-      }
-
-      const media = video();
-
-      // ended只作为待核实信号。
-      if (
-        current.state === 'sync' ||
-        d.h.done ||
-        media?.ended
-      ) {
-        s.pending = {
-          i: item.i,
-          name: item.name
-        };
-
-        record(s, '等待平台确认小节，暂不重播');
-        return;
-      }
-
-      if (media !== v && media) {
-        v = media;
-        bind(v);
-        last = -1;
-        paused = 0;
-      }
-
-      if (media && media.error) {
-        later('视频加载失败');
+      if (m.manual) {
+        fail('检测到手动暂停');
       }
 
       if (
-        media &&
-        !media.paused &&
-        Math.abs(media.currentTime - last) > 0.05
+        r.t - r.pausedAt > C.resumeWait &&
+        !r.request
       ) {
-        last = media.currentTime;
-        moved = now();
-        played = true;
-        paused = 0;
-      }
-
-      if (now() - moved > C.stall) {
-        later('视频长时间未推进');
-      }
-
-      if (media?.paused && !media.seeking) {
-        paused ||= now();
-
-        const user =
-          userAction && now() - userAction < 3500;
-
-        if (user) {
-          manual('检测到手动暂停，点继续可恢复');
+        /*
+         * 不强制恢复平台在后台主动做出的暂停。
+         * 已播放过且没有缓冲证据的暂停也需人工核实。
+         */
+        if (
+          m.hidden ||
+          (m.played && !m.buffer)
+        ) {
+          fail('播放器已暂停，原因未确认。请核对页面后继续');
         }
 
-        if (now() - paused > 1800) {
-          /*
-           * 已经播放过，且没有缓冲故障证据时，
-           * 保留平台或使用者主动暂停的可能性。
-           */
-          if (
-            played &&
-            (!buffered || now() - buffered > C.stall)
-          ) {
-            manual('视频意外暂停，请检查是否需要本人操作');
-          }
+        if (r.plays >= C.retry + 1) {
+          fail('恢复次数已达上限，请手动播放');
+        }
 
-          if (attempts >= C.retry) {
-            manual('播放未成功，请手动播放后继续');
-          }
+        if (
+          v.readyState >= 2 ||
+          (!m.played && !r.plays)
+        ) {
+          r.plays++;
 
-          if (!guard(s)) continue;
+          Media.mute(v);
 
-          attempts++;
+          const req = {
+            at: r.t
+          };
 
-          let timer;
+          r.request = req;
 
-          try {
-            await Promise.race([
-              media.play(),
+          say(
+            s,
+            m.buffer
+              ? '缓冲后尝试恢复'
+              : '请求正常播放'
+          );
 
-              new Promise((_, reject) => {
-                timer = setTimeout(
-                  () => reject(new Error('timeout')),
-                  12000
-                );
-              })
-            ]);
-          } catch (e) {
-            guard(s);
+          Promise.resolve(v.play()).then(
+            () => {
+              if (
+                run === r &&
+                r.request === req
+              ) {
+                m.played = true;
+              }
+            },
 
-            if (e.name === 'NotAllowedError') {
-              manual('浏览器限制自动播放，请手动点播放再继续');
+            e => {
+              if (
+                run === r &&
+                r.request === req
+              ) {
+                r.playError =
+                  e?.name || 'PlayError';
+              }
+            }
+          ).finally(() => {
+            if (r.request === req) {
+              r.request = null;
             }
 
-            later('播放请求未成功');
-          } finally {
-            clearTimeout(timer);
-          }
-
-          guard(s);
-
-          played = true;
-          paused = 0;
+            wake();
+          });
         }
+      }
+    } else {
+      status = v.readyState < 3
+        ? '等待缓冲'
+        : '正在播放';
+    }
+
+    // 仅使用有效观察时间判断停滞。
+    if (r.t - r.progress > C.stall) {
+      if (
+        v.readyState < 3 ||
+        m.buffer
+      ) {
+        fail('缓冲长时间未恢复', true);
+      }
+
+      fail('播放时间没有推进，请检查播放器或平台提示');
+    }
+
+    /*
+     * 随机间隔只读检查。
+     * 不模拟鼠标、键盘或学习者在线活动。
+     */
+    if (!r.audit || r.t >= r.audit) {
+      const a = Math.min(
+        300,
+        Math.max(1, C.auditMin)
+      );
+
+      const b = Math.max(
+        a,
+        Math.min(300, C.auditMax)
+      );
+
+      r.audit =
+        r.t +
+        1000 * (a + Math.random() * (b - a));
+
+      say(
+        s,
+        '只读复核 ' +
+        d.cur.label +
+        ' · ' +
+        d.h.a / 100 + '/' +
+        d.h.b / 100 +
+        ' 学时'
+      );
+    }
+  }
+
+  // ============================================================
+  // 十一、章节调度、进度核实及跨课程切换
+  // ============================================================
+
+  function study(r, p) {
+    const s = r.s;
+    const d = Site.detail();
+
+    status = '等待章节目录与播放器';
+
+    if (Media.fault) {
+      fail(Media.fault);
+    }
+
+    if (
+      !d ||
+      (s.file && !d.file)
+    ) {
+      r.missing ??= r.t;
+
+      if (r.t - r.missing > C.load) {
+        fail('目录、进度或课程类型无法识别', true);
+      }
+
+      r.sig = '';
+      return;
+    }
+
+    r.missing = null;
+
+    if (
+      (s.file && d.file !== s.file) ||
+      (s.b && s.b !== d.h.b) ||
+      (s.cid && s.cid !== p.cid)
+    ) {
+      fail('课程标识、封面或总学时不一致');
+    }
+
+    if (r.stage === 'detail') {
+      limit(r, C.load, '目录没有稳定');
+
+      if (!stable(r, d.sig)) return;
+
+      s.cid = p.cid;
+      s.file = d.file;
+      s.b = d.h.b;
+      s.phase = 'study';
+
+      s.title =
+        d.name ||
+        s.title ||
+        '首节 · ' + d.items[0].name;
+
+      say(
+        s,
+        '已核对目录，共 ' +
+        d.items.length +
+        ' 节'
+      );
+
+      enter(r, 'select');
+    }
+
+    if (r.stage === 'switch') {
+      limit(r, C.switchWait, '切换小节超时');
+
+      if (
+        d.cur.i !== r.want ||
+        !stable(r, d.sig)
+      ) {
+        status = '正在切换小节';
+        return;
+      }
+
+      enter(r, 'select');
+    }
+
+    if (r.stage === 'watch') {
+      const prev = d.items[r.item.i];
+
+      if (prev?.name !== r.item.name) {
+        fail('目录顺序发生变化');
+      }
+
+      if (prev.state === 'done') {
+        s.tries = 0;
+        s.pending = null;
+
+        save(s);
+
+        enter(r, 'select');
+      } else if (
+        d.cur.i !== prev.i ||
+        d.h.done
+      ) {
+        // 网站可能自行切节，保留上一节待确认状态。
+        s.pending = r.item;
+
+        say(s, '章节已变化，等待原小节确认');
+
+        enter(r, 'sync');
+      } else {
+        return playback(r, d);
+      }
+    }
+
+    if (s.pending) {
+      const old = d.items[s.pending.i];
+
+      if (old?.name !== s.pending.name) {
+        fail('原小节与当前目录不符');
+      }
+
+      if (old.state === 'done') {
+        s.pending = null;
+        s.tries = 0;
+
+        save(s);
+
+        enter(r, 'select');
+      } else if (
+        s.pending.ended &&
+        old.i === d.cur.i &&
+        Media.v &&
+        !Media.v.paused
+      ) {
+        /*
+         * 只有确实播放结束且仍待入账的原小节
+         * 才阻止网站刷新后的重复播放。
+         */
+        Media.v.pause();
+      }
+    }
+
+    const target = d.items.find(
+      x => x.state !== 'done'
+    );
+
+    if (
+      s.pending ||
+      (
+        target &&
+        (
+          target.state === 'sync' ||
+          d.h.done
+        )
+      ) ||
+      (!target && !d.h.done)
+    ) {
+      if (r.stage !== 'sync') {
+        enter(r, 'sync');
+      }
+
+      status = '等待平台更新小节及课程学时';
+
+      limit(
+        r,
+        C.sync,
+        '进度仍未同步，请复核'
+      );
+
+      return;
+    }
+
+    // 章节和详情页学时都完成。
+    if (!target && d.h.done) {
+      Media.v?.pause();
+
+      // 独立课程模式到此结束。
+      if (s.solo) {
+        s.mode = 'done';
+
+        say(s, '当前课程已由详情页确认修满');
+
+        release();
+        return;
+      }
+
+      // 班级任务需要返回课程表核实。
+      s.phase = 'check';
+      s.verify = s.key;
+      s.tries = 0;
+      s.section = '';
+
+      say(s, '详情已修满，返回班级复核');
+
+      release();
+
+      if (
+        window.opener &&
+        !window.opener.closed
+      ) {
+        window.close();
+      }
+
+      if (s.home) {
+        setTimeout(() => {
+          const a = read();
+
+          if (
+            !window.closed &&
+            !leaving &&
+            a?.id === s.id &&
+            a.mode === 'go' &&
+            a.phase === 'check' &&
+            Site.route().cid === s.cid
+          ) {
+            location.replace(s.home);
+          }
+        }, 500);
+      }
+
+      return;
+    }
+
+    /*
+     * 网站本身可能已经完成自动切节。
+     * 等待目录稳定后再判断是否需要点击。
+     */
+    status = '核对下一节';
+
+    limit(r, C.load, '小节选择不稳定');
+
+    if (!stable(r, d.sig)) return;
+
+    if (d.cur.i !== target.i) {
+      if (++r.flips > d.items.length + 2) {
+        fail('小节反复切换，请人工核查');
+      }
+
+      r.want = target.i;
+
+      enter(r, 'switch');
+
+      say(
+        s,
+        '进入第 ' +
+        (target.i + 1) +
+        ' 节'
+      );
+
+      ($('.name', target.el) || target.el).click();
+
+      return;
+    }
+
+    s.section = target.name;
+
+    r.item = {
+      i: target.i,
+      name: target.name
+    };
+
+    r.video = null;
+    r.plays = 0;
+    r.request = null;
+    r.playError = '';
+    r.audit = 0;
+
+    enter(r, 'watch');
+
+    say(
+      s,
+      '学习第 ' +
+      (target.i + 1) +
+      ' 节'
+    );
+
+    playback(r, d);
+  }
+
+  // ============================================================
+  // 十二、后台、网络及有效时间管理
+  // ============================================================
+
+  function step(r, p) {
+    if (
+      r.kind !== p.kind ||
+      (
+        r.kind === 'course' &&
+        r.cid !== p.cid
+      ) ||
+      !belongs(p, r.s)
+    ) {
+      fail('页面已切换，请检查登录状态并重新核对');
+    }
+
+    const stamp = now();
+    const gap = stamp - r.last;
+
+    r.last = stamp;
+
+    // 优先检查人工交互要求。
+    const pop = [
+      Site.dialog(),
+      ...Media.frames.map(f => Site.dialog(f))
+    ].filter(Boolean);
+
+    const prompt = pop.find(
+      a => a !== 'wait' && a !== 'resume'
+    );
+
+    if (prompt) {
+      fail(prompt);
+    }
+
+    /*
+     * 页面隐藏时保留播放器的自然行为。
+     *
+     * 不主动暂停正常播放的视频。
+     * 不强制恢复平台在后台做出的暂停。
+     * 不修改document.hidden或visibilityState。
+     * 不执行后台自动切节或自动开课。
+     */
+    if (document.hidden) {
+      r.hidden = true;
+
+      status = '后台保留原生播放，回前台后复核';
+
+      return;
+    }
+
+    // 网络断开期间停止计算故障等待时间。
+    if (navigator.onLine === false) {
+      if (!r.offline) {
+        r.wasPlaying =
+          !!Media.v &&
+          !Media.v.paused;
+      }
+
+      r.offline = true;
+
+      status = '网络断开，等待重新联网';
+
+      return;
+    }
+
+    /*
+     * 后台恢复、网络恢复和浏览器长时间挂起时
+     * 重建时间基线，避免错误累计超时。
+     */
+    if (
+      r.hidden ||
+      r.offline ||
+      gap > 8000
+    ) {
+      if (
+        r.offline &&
+        r.wasPlaying &&
+        Media.v
+      ) {
+        const m = Media.nodes.get(Media.v);
+
+        if (
+          m &&
+          !m.manual &&
+          !m.hidden
+        ) {
+          m.buffer = true;
+        }
+      }
+
+      r.hidden = false;
+      r.offline = false;
+      r.progress = r.t;
+      r.pausedAt = null;
+      r.sig = '';
+    } else {
+      r.t += Math.max(0, gap);
+    }
+
+    if (
+      pop.length ||
+      Site.busy()
+    ) {
+      r.busy ??= r.t;
+
+      r.sig = '';
+
+      status = pop.includes('resume')
+        ? '等待网站自行续播'
+        : '等待页面加载';
+
+      if (r.t - r.busy > C.load) {
+        fail(
+          '页面加载或弹窗等待超时',
+          !pop.length
+        );
+      }
+
+      return;
+    }
+
+    if (r.busy != null) {
+      r.since += r.t - r.busy;
+      r.busy = null;
+      r.progress = r.t;
+    }
+
+    if (p.kind === 'list') {
+      scan(r, p);
+    } else {
+      study(r, p);
+    }
+  }
+
+  // ============================================================
+  // 十三、统一事件调度器及异常恢复
+  // ============================================================
+
+  function pump() {
+    due = Infinity;
+    timer = 0;
+
+    if (
+      leaving ||
+      !document.documentElement
+    ) {
+      return;
+    }
+
+    let delay = 5000;
+
+    try {
+      const p = Site.route();
+
+      if (
+        !p.kind &&
+        !run &&
+        !host &&
+        !Media.nodes.size
+      ) {
+        return;
       }
 
       /*
-       * 随机间隔只进行真实页面状态读取及日志更新。
-       * 不模拟鼠标、键盘、签到、心跳或学习者在场行为。
+       * 路由切换时先暂停旧播放器，
+       * 再释放旧节点监听器。
        */
-      if (now() >= audit) {
-        const min = Math.max(1, Math.min(300, C.auditMin));
-
-        const max = Math.min(
-          300,
-          Math.max(min, C.auditMax)
-        );
-
-        audit = now() +
-          1000 * (min + Math.random() * (max - min));
-
-        record(
-          s,
-          '只读复核 ' +
-          txt($('.i-num', d.cur.el)) +
-          ' · ' +
-          d.h.a / 100 + '/' +
-          d.h.b / 100 + ' 学时'
-        );
+      if (
+        run?.kind === 'course' &&
+        (
+          p.kind !== 'course' ||
+          p.cid !== run.cid ||
+          !belongs(p, run.s)
+        )
+      ) {
+        (run.video || Media.v)?.pause();
       }
 
-      local = media
-        ? media.paused
-          ? '等待播放'
-          : '正在播放，等待平台记录'
-        : '等待视频元素';
-
-      await sleep(800);
-    }
-  }
-
-  // ==================== 十四、章节调度与返回课程表 ====================
-
-  async function study(s) {
-    let d = await wait(
-      s,
-      () => verified(s),
-      '核对课程与目录'
-    );
-
-    s.phase = 'study';
-    s.cid = live;
-
-    // 封面变更时，使用详情页第一节名称作为显示回退。
-    if (!names[s.key.slice(0, 8)]) {
-      s.title = d.items[0].name.replace(/[（(]上[）)]$/, '');
-    }
-
-    record(s, '目录共 ' + d.items.length + ' 节');
-
-    let switches = 0;
-
-    for (;;) {
-      d = await wait(
-        s,
-        () => verified(s),
-        '核对小节'
-      );
-
-      const target = choose(d, s.pending);
-
-      if (target === 'sync') {
-        activeVideo?.pause();
-
-        await wait(s, () => {
-          const v = verified(s);
-
-          return (
-            v &&
-            choose(v, s.pending) !== 'sync' &&
-            v
-          );
-        }, '等待平台学时同步', C.sync);
-
-        continue;
+      if (
+        dirty ||
+        now() >= scanAt ||
+        !p.kind
+      ) {
+        Media.refresh(p);
       }
 
-      if (s.pending) {
-        s.pending = null;
-        s.tries = 0;
-        save(s);
-      }
+      const s = read();
 
-      if (target === 'return') {
-        activeVideo?.pause();
-
-        Object.assign(s, {
-          phase: 'check',
-          verify: s.key,
-          tries: 0,
-          section: ''
-        });
-
-        record(s, '详情页已修满，返回课程表复核');
-
-        // 实际站点通常通过新标签页进入课程。
-        if (window.opener && !window.opener.closed) {
-          window.close();
-
-          // 浏览器若不允许脚本关闭标签，则使用当前标签返回。
-          setTimeout(() => {
-            if (
-              !window.closed &&
-              route() === s.cid &&
-              read().phase === 'check'
-            ) {
-              location.replace(HOME);
-            }
-          }, 700);
-        } else {
-          location.replace(HOME);
+      // 其他标签页的暂停、停止及新任务操作优先。
+      if (
+        run &&
+        (
+          s?.id !== run.s.id ||
+          s?.mode !== 'go'
+        )
+      ) {
+        if (run.kind === 'course') {
+          Media.v?.pause();
         }
 
-        return;
+        release();
       }
 
-      if (d.cur.i !== target.i) {
-        if (++switches > d.items.length + 2) {
-          manual('小节反复切换，请检查目录');
-        }
+      if (run) {
+        const r = run;
 
-        activeVideo?.pause();
-
-        record(s, '进入第 ' + (target.i + 1) + ' 节');
-
-        // 使用网站原有章节列表点击逻辑。
-        ($('.name', target.el) || target.el).click();
-
-        await wait(s, () => {
-          const x = verified(s);
-
-          return (
-            x &&
-            x.cur.i === target.i &&
-            x
-          );
-        }, '等待小节切换');
-
-        continue;
-      }
-
-      s.section = target.name;
-
-      record(s, '学习第 ' + (target.i + 1) + ' 节');
-
-      await watch(s, target);
-    }
-  }
-
-  // ==================== 十五、跨标签任务锁 ====================
-
-  /*
-   * Web Locks 确保同一浏览器同一站点只有一个执行者。
-   * 列表完成点击后释放锁，由课程标签页重新申请。
-   */
-
-  function eligible(s, r) {
-    if (
-      !r ||
-      document.hidden ||
-      s.mode !== 'go' ||
-      leaving
-    ) {
-      return false;
-    }
-
-    if (r === 'list') {
-      return s.phase !== 'open' || now() > s.until;
-    }
-
-    return (
-      (s.phase === 'open' || s.phase === 'study') &&
-      !!s.key &&
-      (!s.cid || s.cid === r)
-    );
-  }
-
-  async function run() {
-    if (working || leaving || !route()) return;
-
-    working = true;
-
-    try {
-      const state = read();
-
-      if (!eligible(state, route()) || !navigator.locks) {
-        return;
-      }
-
-      await navigator.locks.request(
-        K,
-        { ifAvailable: true },
-
-        async lock => {
-          if (!lock) return;
-
-          const s = read();
-          const r = route();
-
-          if (!eligible(s, r)) return;
-
-          live = r;
-
-          try {
-            if (r === 'list' && s.phase === 'open') {
-              manual('未检测到课程页，请允许本站弹窗后点继续');
-            }
-
-            if (r === 'list') {
-              await list(s);
-            } else {
-              await study(s);
-            }
-          } catch (e) {
-            // 用户主动暂停、停止或任务版本已经改变。
+        try {
+          step(r, p);
+        } catch (e) {
+          if (
+            run === r &&
+            read()?.id === r.s.id
+          ) {
             if (
-              e === cancelled ||
-              read().id !== s.id ||
-              leaving
+              r.kind === 'course' &&
+              r.cid === p.cid
             ) {
-              return;
+              Media.v?.pause();
             }
 
-            activeVideo?.pause();
+            const a = r.s;
 
-            // 可恢复故障进行有限次重载。
+            const msg =
+              e.msg ||
+              '页面结构异常，请人工核对';
+
+            /*
+             * 只对明确允许重试的异常进行重载。
+             * 重试次数保存在任务状态中，刷新不会清零。
+             */
             if (
               e.retry &&
-              s.tries < C.retry &&
-              navigator.onLine !== false &&
+              a.tries < C.retry &&
               !document.hidden &&
-              route() === live
+              navigator.onLine !== false
             ) {
-              ++s.tries;
+              a.tries++;
 
-              record(
-                s,
-                e.msg + '，重新加载 ' +
-                s.tries + '/' + C.retry
+              say(
+                a,
+                msg +
+                '，重载 ' +
+                a.tries +
+                '/' +
+                C.retry
               );
 
               reload();
-            } else {
-              s.mode = 'pause';
-
-              record(
-                s,
-                e.msg || '页面结构或播放状态异常，请人工检查'
-              );
+              return;
             }
-          } finally {
-            releaseVideo();
 
-            live = null;
-            local = '';
+            a.mode = 'pause';
 
-            render();
+            say(a, msg);
+
+            release();
           }
         }
-      );
-    } catch {
-      fault = '浏览器锁或存储不可用，已暂停操作';
-      activeVideo?.pause();
+      } else if (!error) {
+        claim(p, s);
+      }
+
+      draw(p, read());
+
+      /*
+       * 自适应调度间隔。
+       * 媒体事件和DOM变化可以提前唤醒。
+       */
+      if (document.hidden) {
+        delay = 12000;
+      } else if (run) {
+        delay = run.stage === 'watch'
+          ? 1200
+          : 500;
+      } else if (
+        p.kind === 'course' &&
+        Media.v &&
+        !Media.v.paused
+      ) {
+        delay = 1500;
+      } else if (s?.mode === 'go') {
+        delay = 2500;
+      }
+    } catch (e) {
+      error = '存储或页面访问异常，请刷新核查';
+
+      if (run) {
+        Media.v?.pause();
+        release();
+      }
+
+      if (ui) {
+        $('aside', ui).textContent = error;
+      }
     } finally {
-      working = false;
+      if (
+        !leaving &&
+        (run || Site.route().kind)
+      ) {
+        wake(delay);
+      }
     }
   }
 
-  // ==================== 十六、DOM及浏览器事件 ====================
+  // ============================================================
+  // 十四、DOM变化监听
+  // ============================================================
 
-  let lastWake = 0;
+  const observer = new MutationObserver(records => {
+    for (const m of records) {
+      const e = m.target.nodeType === 1
+        ? m.target
+        : m.target.parentElement;
 
-  const observer = new MutationObserver(() => {
-    // 限制视频进度条等高频DOM更新造成的重复唤醒。
-    if (wake && now() - lastWake >= 200) {
-      lastWake = now();
-      wake();
+      if (!e || e === host) continue;
+
+      // 新播放器、iframe或媒体元素出现时立即重新扫描。
+      if (
+        m.type === 'childList' &&
+        [
+          ...m.addedNodes,
+          ...m.removedNodes
+        ].some(n =>
+          n.nodeType === 1 &&
+          (
+            n.matches('video,audio,iframe,.play-box') ||
+            n.querySelector('video,audio,iframe,.play-box')
+          )
+        )
+      ) {
+        dirty = true;
+
+        wake(0);
+        return;
+      }
+
+      // 忽略视频进度条和普通动画造成的高频变化。
+      if (
+        e.closest?.('.video-js,.ivu-progress,head')
+      ) {
+        continue;
+      }
+
+      if (
+        run ||
+        e.closest?.('.class-box,.list-box,.ivu-modal-wrap,#app')
+      ) {
+        wake(180);
+        return;
+      }
     }
   });
 
-  observer.observe(document.documentElement, {
-    childList: true,
+  observer.observe(document, {
     subtree: true,
+    childList: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ['class', 'hidden']
+    attributeFilter: [
+      'class',
+      'hidden',
+      'aria-hidden'
+    ]
   });
 
-  // 记录真实的使用者播放器操作，尊重手动暂停。
-  function touched(e) {
+  // ============================================================
+  // 十五、用户操作、SPA路由和浏览器生命周期
+  // ============================================================
+
+  // 仅观察真实用户操作，不生成虚假交互事件。
+  function touch(e) {
     if (
       e.isTrusted &&
       (
-        e.target.closest?.('.play-box') ||
+        e.target.closest?.(
+          'video,audio,.vjs-play-control,.vjs-big-play-button'
+        ) ||
         (
           e.type === 'keydown' &&
-          ['Space', 'KeyK', 'MediaPlayPause'].includes(e.code)
+          [
+            'Space',
+            'KeyK',
+            'MediaPlayPause'
+          ].includes(e.code)
         )
       )
     ) {
-      userAction = now();
+      recentTouch = now();
     }
   }
 
-  document.addEventListener('pointerdown', touched, true);
-  document.addEventListener('keydown', touched, true);
+  document.addEventListener(
+    'pointerdown',
+    touch,
+    true
+  );
 
-  // 同步课程列表标签页和播放器标签页的控制状态。
-  window.addEventListener('storage', e => {
-    if (e.key !== K) return;
+  document.addEventListener(
+    'keydown',
+    touch,
+    true
+  );
 
-    if (read().mode !== 'go') {
-      activeVideo?.pause();
-    }
-
-    wake?.();
-    render();
-    run();
-  });
-
-  // SPA 路由变化及登录失效跳转处理。
-  function routeChanged() {
-    if (!route() && (live || (panel && !panel.hidden))) {
-      const s = read();
-
-      if (
-        s.mode === 'go' &&
-        (live || s.phase === 'open')
-      ) {
-        activeVideo?.pause();
-
-        s.mode = 'pause';
-
-        log(s, '已离开学习页，请核对登录状态后继续');
-
-        save(s);
-      }
-    }
-
-    wake?.();
-    render();
-    run();
-  }
-
-  window.addEventListener('hashchange', routeChanged);
-  window.addEventListener('popstate', routeChanged);
-
-  window.addEventListener('offline', () => {
-    wake?.();
-  });
-
-  // 页面进入后台时暂停，不规避平台的前台学习要求。
+  /*
+   * 页面可见性改变只更新观察基线。
+   * 不因为切换标签、窗口或最小化而主动暂停播放器。
+   */
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && activeVideo) {
-      activeVideo.pause();
+    if (run) {
+      run.hidden = true;
+      run.last = now();
     }
 
-    wake?.();
-    render();
-    run();
+    dirty = true;
+    wake(0);
   });
 
+  // 其他标签页修改任务状态或静音设置时立即同步。
+  window.addEventListener('storage', e => {
+    if (e.key === M) {
+      Media.preference(e.newValue !== '0');
+    }
+
+    if (
+      e.key === M ||
+      e.key === K ||
+      e.key === null
+    ) {
+      wake(0);
+    }
+  });
+
+  for (const event of [
+    'hashchange',
+    'popstate',
+    'online',
+    'offline',
+    'focus',
+    'pageshow'
+  ]) {
+    window.addEventListener(event, () => {
+      if (event === 'pageshow') {
+        leaving = false;
+      }
+
+      if (event === 'offline' && run) {
+        run.wasPlaying =
+          !!Media.v &&
+          !Media.v.paused;
+
+        run.offline = true;
+      }
+
+      dirty = true;
+      wake(0);
+    });
+  }
+
+  // 页面真正退出时释放绑定和任务锁。
   window.addEventListener('pagehide', () => {
     leaving = true;
-    wake?.();
-  });
 
-  window.addEventListener('pageshow', () => {
-    leaving = false;
-    render();
-    run();
-  });
+    clearTimeout(timer);
 
-  // ==================== 十七、统一调度及初始化 ====================
+    due = Infinity;
 
-  // 每个顶层页面只创建一个常驻调度器。
-  setInterval(() => {
-    if (
-      route() ||
-      live ||
-      (panel && !panel.hidden)
-    ) {
-      render();
-      run();
+    release();
+
+    for (const m of Media.nodes.values()) {
+      m.abort.abort();
     }
-  }, 1000);
 
-  render();
-  run();
+    Media.nodes.clear();
+    Media.v = null;
+    Media.frames = [];
+
+    dirty = true;
+  });
+
+  // ============================================================
+  // 十六、初始化
+  // ============================================================
+
+  document.addEventListener(
+    'DOMContentLoaded',
+    () => wake(0),
+    { once: true }
+  );
+
+  wake(0);
+
 })();
